@@ -29,11 +29,75 @@ import subprocess
 import threading
 import time
 
+from gear_sonic.utils.hand.dex3_retargeting_solver import Dex3RetargetingSolver
+from gear_sonic.utils.hand.retargeter import Retargeter
 import msgpack
 import numpy as np
 from scipy.spatial.transform import Rotation as R, Rotation as sRot
 import torch
 import zmq
+
+USE_SMPL = False
+
+try:
+    from pynput import keyboard as _pynput_keyboard
+    _KB_AVAILABLE = True
+except ImportError:
+    print("Warning: pynput not available. Keyboard control disabled (install with: pip install pynput)")
+    _KB_AVAILABLE = False
+
+
+WITH_HAND_VR = True
+
+class _KeyboardState:
+    """
+    Non-blocking keyboard state tracker using pynput.
+
+    Keyboard → Controller mapping:
+      Face buttons : a=A, b=B, x=X, y=Y
+      Menu button  : m = left menu
+      Axis clicks  : z = left axis click, c = right axis click
+      Left stick   : w/s = ly (+/-), d/a = lx (+/-)
+      Right stick  : arrow right/left = rx (+/-), arrow up/down = ry (+/-)
+      Triggers     : t = left trigger (1.0 when held), r = right trigger
+      Grips        : g = left grip (1.0 when held), h = right grip
+    """
+
+    def __init__(self):
+        self._pressed: set = set()
+        self._lock = threading.Lock()
+        if _KB_AVAILABLE:
+            self._listener = _pynput_keyboard.Listener(
+                on_press=self._on_press, on_release=self._on_release
+            )
+            self._listener.daemon = True
+            self._listener.start()
+            print("[Keyboard] Input active — see docstring for key mapping")
+        else:
+            self._listener = None
+
+    def _key_name(self, key) -> str:
+        try:
+            return key.char.lower() if key.char else ""
+        except AttributeError:
+            # Special keys (arrows, etc.)
+            return str(key)
+
+    def _on_press(self, key):
+        with self._lock:
+            self._pressed.add(self._key_name(key))
+
+    def _on_release(self, key):
+        with self._lock:
+            self._pressed.discard(self._key_name(key))
+
+    def is_pressed(self, *names: str) -> bool:
+        with self._lock:
+            return any(n in self._pressed for n in names)
+
+
+# Singleton keyboard state — shared by all getter functions
+_kb = _KeyboardState()
 
 from gear_sonic.utils.teleop.zmq.zmq_poller import ZMQPoller
 from gear_sonic.trl.utils.rotation_conversion import decompose_rotation_aa
@@ -75,6 +139,13 @@ try:
     import xrobotoolkit_sdk as xrt
 except ImportError:
     xrt = None
+
+try:
+    from gear_sonic.utils.slime.smpl_service import SMPLService
+except ImportError as e:
+
+    print("Warning: SMPLService not available: ", e)
+    SMPLService = None
 
 try:
     from gear_sonic.utils.teleop.solver.hand.g1_gripper_ik_solver import (
@@ -349,6 +420,10 @@ def run_vr3pt_live_visualizer():
     Live visualizer for real VR 3-point pose data from Pico.
     Captures one frame from Pico and displays it alongside reference frames.
     """
+    if SMPLService is None:
+        raise ImportError(
+            "SMPLService not available. Install the required package to use live visualizer."
+        )
     if xrt is None:
         raise ImportError(
             "XRoboToolkit SDK not available. Install xrobotoolkit_sdk to use live visualizer."
@@ -361,18 +436,26 @@ def run_vr3pt_live_visualizer():
     print("VR 3-Point Pose Live Visualizer (PyVista)")
     print("=" * 60)
 
-    # Initialize XRT
-    subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
-    xrt.init()
+    service = None
+
+    if USE_SMPL:
+        service = SMPLService(with_hand_vr=WITH_HAND_VR)
+        service.start()
+    else:
+        # Initialize XRT
+        subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
+        xrt.init()
+        service = xrt
+
     print("Waiting for body tracking data...")
-    while not xrt.is_body_data_available():
+    while not service.has_pose():
         print("waiting for body data...")
         time.sleep(1)
 
     print("Body data available! Capturing VR 3-point pose...")
 
     # Capture body poses and compute vr_3pt_pose
-    body_poses = xrt.get_body_joints_pose()
+    body_poses = service.get_body_joints_pose()  # List of 24 joints, each [x, y, z, qx, qy, qz, qw] in Unity frame
     body_poses_np = np.array(body_poses)
 
     # Process to get 3-point pose (L-Wrist, R-Wrist, Neck)
@@ -399,9 +482,13 @@ def run_vr3pt_realtime_visualizer(update_hz: int = 10):
     Args:
         update_hz: Update rate in Hz (default 10)
     """
+    if SMPLService is None:
+        raise ImportError(
+            "SMPLService not available. Install the required package to use live visualizer."
+        )
     if xrt is None:
         raise ImportError(
-            "XRoboToolkit SDK not available. Install xrobotoolkit_sdk to use realtime visualizer."
+            "XRoboToolkit SDK not available. Install xrobotoolkit_sdk to use live visualizer."
         )
 
     if VR3PtPoseVisualizer is None:
@@ -411,11 +498,17 @@ def run_vr3pt_realtime_visualizer(update_hz: int = 10):
     print("VR 3-Point Pose Real-time Visualizer (PyVista)")
     print("=" * 60)
 
-    # Initialize XRT
-    subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
-    xrt.init()
+    service = None
+    if USE_SMPL:
+        service = SMPLService(with_hand_vr=WITH_HAND_VR)
+        service.start()
+    else:
+        # Initialize XRT
+        subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
+        xrt.init()
+        service = xrt
     print("Waiting for body tracking data...")
-    while not xrt.is_body_data_available():
+    while not service.has_pose():
         print("waiting for body data...")
         time.sleep(1)
 
@@ -431,7 +524,7 @@ def run_vr3pt_realtime_visualizer(update_hz: int = 10):
     try:
         while visualizer.is_open:
             # Get new data from Pico
-            body_poses = xrt.get_body_joints_pose()
+            body_poses = service.get_body_joints_pose()
             body_poses_np = np.array(body_poses)
             vr_3pt_pose = _process_3pt_pose(body_poses_np)
 
@@ -585,16 +678,6 @@ def compute_from_body_poses(parent_indices: list, device, body_poses_np: np.ndar
     return process_smpl_joints(body_pose, global_orient, transl)
 
 
-# def compute_latest_frame(parent_indices: list, device) -> tuple[np.ndarray, np.ndarray]:
-#     """
-#     Pull body data from XRoboToolkit, compute local SMPL joints and body orientation.
-#     Returns (smpl_joints_local_np [24,3], global_orient_quat_np [4,])
-#     """
-#     body_poses = xrt.get_body_joints_pose()
-#     body_poses_np = np.array(body_poses)
-#     return compute_from_body_poses(parent_indices, device, body_poses_np)
-
-
 def init_hand_ik_solvers():
     """Initialize hand IK solvers if available."""
     if G1GripperInverseKinematicsSolver is not None:
@@ -606,91 +689,247 @@ def init_hand_ik_solvers():
     return None, None
 
 
+def init_dex_solver():
+    if Dex3RetargetingSolver is not None:
+        left_solver = Dex3RetargetingSolver(side="left")
+        right_solver = Dex3RetargetingSolver(side="right")
+        print("Dex3 retargeting solver initialized")
+        return left_solver, right_solver
+    print("Warning: Dex3 retargeting solver not available")
+    return None, None
+
 def get_controller_inputs():
-    """Fetch controller button/trigger states from XRoboToolkit."""
-    left_trigger = xrt.get_left_trigger()
-    right_trigger = xrt.get_right_trigger()
-    left_grip = xrt.get_left_grip()
-    right_grip = xrt.get_right_grip()
-    left_menu_button = xrt.get_left_menu_button()
-    return left_menu_button, left_trigger, right_trigger, left_grip, right_grip
+    """Fetch controller button/trigger states from keyboard.
+
+    Keyboard mapping:
+      left_menu_button : m
+      left_trigger     : t  (1.0 when held)
+      right_trigger    : r  (1.0 when held)
+      left_grip        : g  (1.0 when held)
+      right_grip       : h  (1.0 when held)
+    """
+    if USE_SMPL:
+        left_menu_button = _kb.is_pressed("m")
+        left_trigger = 1.0 if _kb.is_pressed("t") else 0.0
+        right_trigger = 1.0 if _kb.is_pressed("r") else 0.0
+        left_grip = 1.0 if _kb.is_pressed("g") else 0.0
+        right_grip = 1.0 if _kb.is_pressed("h") else 0.0
+        return left_menu_button, left_trigger, right_trigger, left_grip, right_grip
+    else:
+        if xrt is None:
+            return False, 0.0, 0.0, 0.0, 0.0
+        left_trigger = xrt.get_left_trigger()
+        right_trigger = xrt.get_right_trigger()
+        left_grip = xrt.get_left_grip()
+        right_grip = xrt.get_right_grip()
+        left_menu_button = xrt.get_left_menu_button()
+        return left_menu_button, left_trigger, right_trigger, left_grip, right_grip
 
 
 def get_controller_axes():
-    """Fetch joystick axes (lx, ly, rx, ry). Falls back to zeros if not available."""
-    if xrt is None:
-        return 0.0, 0.0, 0.0, 0.0
-    try:
-        left_axis = xrt.get_left_axis()  # expected [x, y]
-        right_axis = xrt.get_right_axis()  # expected [x, y]
-        lx = float(left_axis[0]) if len(left_axis) >= 1 else 0.0
-        ly = float(left_axis[1]) if len(left_axis) >= 2 else 0.0
-        rx = float(right_axis[0]) if len(right_axis) >= 1 else 0.0
-        ry = float(right_axis[1]) if len(right_axis) >= 2 else 0.0
+    """Fetch joystick axes (lx, ly, rx, ry) from keyboard.
+
+    Keyboard mapping:
+      Left stick  lx : d (+1.0) / a (-1.0)
+      Left stick  ly : w (+1.0) / s (-1.0)
+      Right stick rx : arrow-right (+1.0) / arrow-left (-1.0)
+      Right stick ry : arrow-up (+1.0) / arrow-down (-1.0)
+    """
+    if USE_SMPL:
+        _RIGHT = "Key.right"
+        _LEFT  = "Key.left"
+        _UP    = "Key.up"
+        _DOWN  = "Key.down"
+        lx = (1.0 if _kb.is_pressed("d") else 0.0) - (1.0 if _kb.is_pressed("a") else 0.0)
+        ly = (1.0 if _kb.is_pressed("w") else 0.0) - (1.0 if _kb.is_pressed("s") else 0.0)
+        rx = (1.0 if _kb.is_pressed(_RIGHT) else 0.0) - (1.0 if _kb.is_pressed(_LEFT) else 0.0)
+        ry = (1.0 if _kb.is_pressed(_UP) else 0.0) - (1.0 if _kb.is_pressed(_DOWN) else 0.0)
         return lx, ly, rx, ry
-    except Exception:
-        return 0.0, 0.0, 0.0, 0.0
+    else:
+        if xrt is None:
+            return 0.0, 0.0, 0.0, 0.0
+        try:
+            left_axis = xrt.get_left_axis()  # expected [x, y]
+            right_axis = xrt.get_right_axis()  # expected [x, y]
+            lx = float(left_axis[0]) if len(left_axis) >= 1 else 0.0
+            ly = float(left_axis[1]) if len(left_axis) >= 2 else 0.0
+            rx = float(right_axis[0]) if len(right_axis) >= 1 else 0.0
+            ry = float(right_axis[1]) if len(right_axis) >= 2 else 0.0
+            return lx, ly, rx, ry
+        except Exception:
+            return 0.0, 0.0, 0.0, 0.0
 
 
 def get_menu_buttons():
-    """Fetch both menu buttons (left, right). Falls back to False if not available."""
-    if xrt is None:
-        return False, False
+    """Fetch both menu buttons (left, right) from keyboard.
 
-    def _safe_btn(attr):
-        try:
-            fn = getattr(xrt, attr)
-            return bool(fn())
-        except Exception:
-            return False
+    Keyboard mapping:
+      left menu  : m
+      right menu : n
+    """
+    if USE_SMPL:
+        left_menu = _kb.is_pressed("m")
+        right_menu = _kb.is_pressed("n")
+        return left_menu, right_menu
+    else:
+        if xrt is None:
+            return False, False
 
-    left = _safe_btn("get_left_menu_button")
-    right = _safe_btn("get_right_menu_button")
-    return left, right
+        def _safe_btn(attr):
+            try:
+                fn = getattr(xrt, attr)
+                return bool(fn())
+            except Exception:
+                return False
+
+        left = _safe_btn("get_left_menu_button")
+        right = _safe_btn("get_right_menu_button")
+        return left, right
 
 
 def get_axis_clicks():
-    """Fetch both axis click buttons (left, right). Falls back to False if not available."""
-    if xrt is None:
-        return False, False
+    """Fetch both axis click buttons (left, right) from keyboard.
 
-    def _safe_btn(attr):
-        try:
-            fn = getattr(xrt, attr)
-            return bool(fn())
-        except Exception:
-            return False
+    Keyboard mapping:
+      left axis click  : z
+      right axis click : c
+    """
+    if USE_SMPL:
+        return _kb.is_pressed("z"), _kb.is_pressed("c")
+    else:
+        if xrt is None:
+            return False, False
 
-    left = _safe_btn("get_left_axis_click")
-    right = _safe_btn("get_right_axis_click")
-    return left, right
+        def _safe_btn(attr):
+            try:
+                fn = getattr(xrt, attr)
+                return bool(fn())
+            except Exception:
+                return False
+
+        left = _safe_btn("get_left_axis_click")
+        right = _safe_btn("get_right_axis_click")
+        return left, right
 
 
 def get_face_buttons():
-    """Fetch primary face buttons A and X. Returns (a_pressed, x_pressed)."""
-    if xrt is None:
-        return False, False
-    try:
-        a_pressed = bool(xrt.get_A_button())
-        x_pressed = bool(xrt.get_X_button())
-        return a_pressed, x_pressed
-    except Exception:
-        return False, False
+    """Fetch primary face buttons A and X from keyboard.
+
+    Keyboard mapping: a=A, x=X
+    """
+    if USE_SMPL:
+        return _kb.is_pressed("a"), _kb.is_pressed("x")
+    else:
+        if xrt is None:
+            return False, False
+        try:
+            a_pressed = bool(xrt.get_A_button())
+            x_pressed = bool(xrt.get_X_button())
+            return a_pressed, x_pressed
+        except Exception:
+            return False, False
 
 
 def get_abxy_buttons():
-    """Fetch A,B,X,Y face buttons as booleans (a,b,x,y)."""
-    if xrt is None:
-        return False, False, False, False
-    try:
-        a_pressed = bool(xrt.get_A_button())
-        b_pressed = bool(xrt.get_B_button())
-        x_pressed = bool(xrt.get_X_button())
-        y_pressed = bool(xrt.get_Y_button())
-        return a_pressed, b_pressed, x_pressed, y_pressed
-    except Exception:
-        return False, False, False, False
+    """Fetch A, B, X, Y face buttons from keyboard.
 
+    Keyboard mapping: a=A, b=B, x=X, y=Y
+    """
+    if USE_SMPL:
+        return (
+            _kb.is_pressed("a"),
+            _kb.is_pressed("b"),
+            _kb.is_pressed("x"),
+            _kb.is_pressed("y"),
+        )
+    else:
+        if xrt is None:
+            return False, False, False, False
+        try:
+            a_pressed = bool(xrt.get_A_button())
+            b_pressed = bool(xrt.get_B_button())
+            x_pressed = bool(xrt.get_X_button())
+            y_pressed = bool(xrt.get_Y_button())
+            return a_pressed, b_pressed, x_pressed, y_pressed
+        except Exception:
+            return False, False, False, False
+
+left_hand = [
+    [-0.119309559, -0.557045162, -0.233397886, 0.2645233, -0.0882121548, 0.162630782, 0.9464657], 
+    [-0.124902569, -0.5855693, -0.186180249, 0.228914335, -0.0281253327, 0.177876458, 0.9566437], 
+    [-0.09274207, -0.5778392, -0.208961666, 0.175920352, -0.312385261, -0.469464719, 0.8068893], 
+    [-0.0728201, -0.5781215, -0.231067792, 0.0958261341, -0.264769465, -0.497874349, 0.8202656], 
+    [-0.0572162345, -0.5812486, -0.2558613, 0.04718028, -0.234881654, -0.5126531, 0.82449466], 
+    [-0.0441177152, -0.5861492, -0.282466561, 0.04718028, -0.234881654, -0.5126531, 0.82449466], 
+    [-0.105694354, -0.571773052, -0.205005765, 0.233481258, -0.153086424, 0.161185637, 0.946609855],
+    [-0.09404051, -0.535646558, -0.256885171, -0.05284832, -0.166621849, 0.137111276, 0.975010157],
+    [-0.08037322, -0.5379561, -0.294689059, -0.279916257, -0.194124937, 0.09424004, 0.935457766],
+    [-0.0712121055, -0.548691034, -0.311611176, -0.417564958, -0.206101924, 0.06393963, 0.882651269],
+    [-0.0619568825, -0.564460158, -0.324173629, -0.417564958, -0.206101924, 0.06393963, 0.882651269],
+    [-0.121857435, -0.5737274, -0.206783578, 0.2645233, -0.0882121548, 0.162630782, 0.9464657],
+    [-0.116761684, -0.540362954, -0.2600122, 0.039908044, -0.06863471, 0.214100555, 0.9735798],
+    [-0.111185305, -0.535247445, -0.3071921, -0.37890932, -0.153360948, 0.1644253, 0.897704],
+    [-0.100840837, -0.5515376, -0.3244182, -0.5547495, -0.18379277, 0.129529387, 0.8010589],
+    [-0.0893168151, -0.573658, -0.33275488, -0.5547495, -0.18379277, 0.129529387, 0.8010589],
+    [-0.134488046, -0.578070164, -0.2082779, 0.225049034, -0.03990036, 0.175429821, 0.9575935],
+    [-0.134642228, -0.552013636, -0.260722846, 0.0524520129, -0.035239242, 0.242328152, 0.968134344],
+    [-0.132712662, -0.5466606, -0.3054265, -0.372324646, -0.136797279, 0.203126013, 0.895209849],
+    [-0.12416067, -0.559847951, -0.320214361, -0.479982764, -0.1608286, 0.184688389, 0.842401862],
+    [-0.114171289, -0.576535, -0.3310701, -0.479982764, -0.1608286, 0.184688389, 0.842401862],
+    [-0.145757109, -0.58613205, -0.208791047, 0.17387788, 0.0264960378, 0.195253789, 0.9648526],
+    [-0.152809054, -0.5669002, -0.263473362, 0.05760727, 0.0215112716, 0.278549463, 0.958451331],
+    [-0.154883087, -0.564125836, -0.2914765, -0.300006777, -0.08276932, 0.266860068, 0.912102461],
+    [-0.149387747, -0.5730025, -0.30570814, -0.421080053, -0.118241914, 0.253152847, 0.862916052],
+    [-0.140882522, -0.5865839, -0.318286568, -0.421080053, -0.118241914, 0.253152847, 0.862916052]
+]
+right_hand = [
+    [0.3769918, -0.5405798, -0.34546268, 0.290069073, -0.0797570348, -0.0795460939, 0.9503532],
+    [0.3668419, -0.569341, -0.2991436, 0.254702836, -0.142175943, -0.101636879, 0.9510954],
+    [0.344727725, -0.5635158, -0.332176924, 0.07914215, 0.10296873, 0.5517505, 0.8238358],
+    [0.3370722, -0.5630191, -0.3609414, -0.008022678, 0.0443139076, 0.559524357, 0.8275895],
+    [0.335179478, -0.56486243, -0.390294164, -0.105808869, -0.0221470874, 0.5608399, 0.8208366],
+    [0.339838, -0.5693393, -0.419658929, -0.105808869, -0.0221470874, 0.5608399, 0.8208366],
+    [0.354956061, -0.5566588, -0.3238865, 0.266389281, -0.0157990176, -0.08303328, 0.9601524],
+    [0.360569239, -0.5193668, -0.375973552, 0.08685415, -0.0784645, -0.112425588, 0.9867422],
+    [0.367592156, -0.5131739, -0.415148944, -0.3441453, -0.0227514878, -0.135198578, 0.9288529],
+    [0.366477579, -0.527403, -0.4319458, -0.534319639, 0.00660467148, -0.136940464, 0.834090054],
+    [0.362986684, -0.547144055, -0.441462547, -0.534319639, 0.00660467148, -0.136940464, 0.834090054],
+    [0.3707549, -0.557559, -0.319644064, 0.290069073, -0.0797570348, -0.0795460939, 0.9503532],
+    [0.383228719, -0.5236006, -0.371281266, 0.130107015, -0.157168046, -0.174310371, 0.963320434],
+    [0.399864227, -0.5142401, -0.4151041, -0.295811385, -0.0671737045, -0.224885762, 0.925964236],
+    [0.399643242, -0.529194653, -0.4362199, -0.4742119, -0.021064, -0.2337567, 0.84855],
+    [0.394752264, -0.550624251, -0.450673, -0.4742119, -0.021064, -0.2337567, 0.84855],
+    [0.383315057, -0.5610723, -0.316380948, 0.248914659, -0.1334056, -0.10084413, 0.9539785],
+    [0.401172638, -0.5348306, -0.365617961, 0.0169320982, -0.160995468, -0.211957008, 0.963778],
+    [0.415484875, -0.5364297, -0.4083347, -0.429529369, -0.0450778157, -0.2623228, 0.862936437],
+    [0.412298083, -0.5529427, -0.4218658, -0.528740346, -0.0136815691, -0.265815824, 0.8059705],
+    [0.406522781, -0.5720905, -0.431677848, -0.528740346, -0.0136815691, -0.265815824, 0.8059705],
+    [0.3944852, -0.5683932, -0.31263724, 0.180991963, -0.19195433, -0.133798748, 0.9552452],
+    [0.4187861, -0.550942242, -0.362807, -0.07625436, -0.1500958, -0.27122128, 0.947679043],
+    [0.425652236, -0.557322443, -0.389427632, -0.4158484, -0.0411213934, -0.307243764, 0.8549739],
+    [0.422379583, -0.570319057, -0.400916, -0.5186747, -0.00269841263, -0.30997166, 0.796798],
+    [0.415912956, -0.587191761, -0.4103284, -0.5186747, -0.00269841263, -0.30997166, 0.796798]
+]
+def get_hand_data() -> tuple[bool, np.ndarray | None, bool, np.ndarray | None]:
+    """Fetch hand positions"""
+    if xrt is None:
+        return False, None, False, None
+    try:
+        left_hand_active = xrt.get_left_hand_is_active() == 1
+        left_pose = None
+        if left_hand_active:
+            left_pose = xrt.get_left_hand_tracking_state()
+
+
+        right_hand_active = xrt.get_right_hand_is_active() == 1
+        right_pose = None
+        if right_hand_active:
+            right_pose = xrt.get_right_hand_tracking_state()
+            
+        return left_hand_active, np.array(left_pose, dtype=np.float32), right_hand_active, np.array(right_pose, dtype=np.float32)
+        # return True, np.array(left_hand, dtype=np.float32), True, np.array(right_hand, dtype=np.float32)
+    except Exception:
+        return False, None, False, None
 
 def compute_hand_joints_from_inputs(
     left_solver, right_solver, left_trigger, left_grip, right_trigger, right_grip
@@ -705,6 +944,43 @@ def compute_hand_joints_from_inputs(
         left_hand_joints = np.zeros((1, 7), dtype=np.float32)
         right_hand_joints = np.zeros((1, 7), dtype=np.float32)
     return left_hand_joints, right_hand_joints
+
+def pico_hand_to_finger_data(hand_array):
+    transforms = np.zeros((len(hand_array), 4, 4), dtype=np.float32)
+
+    for i, joint in enumerate(hand_array):
+        T = np.eye(4, dtype=np.float32)
+        T[:3, 3] = joint[:3]
+        transforms[i] = T
+
+    return {"position": transforms}
+
+def compute_hand_joints_from_hand_pose(
+    left_solver,
+    right_solver,
+    left_hand_active,
+    left_pose,
+    right_hand_active,
+    right_pose,
+):
+    # -------------------------
+    # LEFT
+    # -------------------------
+    if left_hand_active and left_pose is not None:
+        left_hand_joints = left_solver(np.array(left_pose, dtype=np.float32)[1:])
+    else:
+        left_hand_joints = np.zeros((1, 7), dtype=np.float32)
+
+    # -------------------------
+    # RIGHT
+    # -------------------------
+    if right_hand_active and right_pose is not None:
+        right_hand_joints = right_solver(np.array(right_pose, dtype=np.float32)[1:])
+    else:
+        right_hand_joints = np.zeros((1, 7), dtype=np.float32)
+
+    return left_hand_joints, right_hand_joints
+
 
 
 def _quat_lerp_normalized(q0: np.ndarray, q1: np.ndarray, alpha: float) -> np.ndarray:
@@ -741,7 +1017,7 @@ def _interp_pose_axis_angle(
 
 class PicoReader:
     """
-    Background reader that pulls Pico/XRT data as fast as possible and computes dt/FPS.
+    Background reader that pulls SlimeVR data as fast as possible and computes dt/FPS.
     """
 
     def __init__(self, max_queue_size: int = 15):
@@ -752,11 +1028,18 @@ class PicoReader:
         self._last_stamp_ns = None
         self._latest = None
         self._lock = threading.Lock()
+        # if SMPLService is None:
+        #     raise ImportError("SMPLService not available. Install the required package to use PicoReader.")
+        # self._smpl_service = SMPLService(with_hand_vr=WITH_HAND_VR)
 
     def start(self):
+        # if USE_SMPL:
+        #     self._smpl_service.start()
         self._thread.start()
 
     def stop(self):
+        # if USE_SMPL:
+        #     self._smpl_service.stop()
         self._stop.set()
         self._thread.join(timeout=1.0)
 
@@ -767,6 +1050,12 @@ class PicoReader:
     def _run(self):
         last_report = time.time()
         while not self._stop.is_set():
+            # if USE_SMPL:
+            #     if not self._smpl_service.has_pose():
+            #         time.sleep(0.001)
+            #         continue
+            #     stamp_ns = time.time_ns()
+            # else:
             if not xrt.is_body_data_available():
                 time.sleep(0.001)
                 continue
@@ -784,6 +1073,9 @@ class PicoReader:
             t_realtime = time.time()
             t_monotonic = time.monotonic()
             try:
+                # if USE_SMPL:
+                #     body_poses = self._smpl_service.get_body_joints_pose()
+                # else:
                 body_poses = xrt.get_body_joints_pose()
 
                 sample = {
@@ -1197,6 +1489,7 @@ class PoseStreamer:
         self.record_idx = 0
 
         self.left_hand_ik_solver, self.right_hand_ik_solver = init_hand_ik_solvers()
+        self.left_dex_solver, self.right_dex_solver = init_dex_solver()
         self.parent_indices = [
             -1,
             0,
@@ -1248,6 +1541,7 @@ class PoseStreamer:
             True  # Start with buffer cleared - wait for full buffer before first send
         )
         self.yaw_accumulator = YawAccumulator()
+        self.retargeter = Retargeter()
 
     def reset_yaw(self):
         """Called when entering pose mode. Resets yaw only.
@@ -1281,6 +1575,8 @@ class PoseStreamer:
         # Get A and B button states for data collection control
         a_pressed, b_pressed, x_pressed, y_pressed = get_abxy_buttons()
 
+        left_hand_active, left_hand_pose, right_hand_active, right_hand_pose = get_hand_data()
+
         # Data collection toggle logic (edge-triggered)
         # Left grip + A = toggle_data_collection
         # Left grip + B = toggle_data_abort
@@ -1293,14 +1589,25 @@ class PoseStreamer:
         self.toggle_data_collection_last = toggle_data_collection_tmp
         self.toggle_data_abort_last = toggle_data_abort_tmp
 
-        left_hand_joints, right_hand_joints = compute_hand_joints_from_inputs(
-            self.left_hand_ik_solver,
-            self.right_hand_ik_solver,
-            left_trigger,
-            left_grip,
-            right_trigger,
-            right_grip,
-        )
+        if left_hand_active and right_hand_active:
+            left_hand_joints, right_hand_joints = self.retargeter.control_process(left_hand_pose, right_hand_pose)
+            # left_hand_joints, right_hand_joints = compute_hand_joints_from_hand_pose(
+            #     left_solver=self.left_dex_solver,
+            #     right_solver=self.right_dex_solver,
+            #     left_hand_active=left_hand_active,
+            #     left_pose=left_hand_pose,
+            #     right_hand_active=right_hand_active,
+            #     right_pose=right_hand_pose,
+            # )
+        else:
+            left_hand_joints, right_hand_joints = compute_hand_joints_from_inputs(
+                self.left_hand_ik_solver,
+                self.right_hand_ik_solver,
+                left_trigger,
+                left_grip,
+                right_trigger,
+                right_grip,
+            )
         smpl_pose_np = (
             latest_data["smpl_pose"].detach().cpu().numpy()[:, :63].reshape(-1, 21, 3)[0]
         ).astype(np.float32)
@@ -1505,17 +1812,23 @@ def run_pico(
     enable_waist_tracking: bool = False,
     enable_smpl_vis: bool = False,
 ):
-    """Run Pico body tracking with real-time visualization and ZMQ streaming."""
+    """Run SlimeVR body tracking with real-time visualization and ZMQ streaming."""
+    if SMPLService is None:
+        raise ImportError(
+            "SMPLService not available. Install the required package to use PicoReader."
+        )
     if xrt is None:
         raise ImportError(
-            "XRoboToolkit SDK not available. Install xrobotoolkit_sdk to run Pico streaming."
+            "XRoboToolkit SDK not available. Install xrobotoolkit_sdk to run the manager."
         )
-    subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
-    xrt.init()
-    print("Waiting for body tracking data...")
-    while not xrt.is_body_data_available():
-        print("waiting for body data...")
-        time.sleep(1)
+    if not USE_SMPL:    
+        subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
+        xrt.init()
+        print("Waiting for body tracking data...")
+        while not xrt.is_body_data_available():
+            print("waiting for body data...")
+            time.sleep(1)
+
     context = zmq.Context()
     socket = context.socket(zmq.PUB)
     socket.bind(f"tcp://*:{port}")
@@ -1677,8 +1990,11 @@ class PlannerStreamer:
     def run_once(self, stream_mode: StreamMode):
         """Execute one iteration of the planner control loop."""
         try:
-            # Avoid sending old commands if XRT timestamp hasn't advanced, in case of headset disconnect
-            xrt_timestamp = xrt.get_time_stamp_ns()
+            # Use a monotonic timestamp to pace the loop (replaces xrt.get_time_stamp_ns)
+            if USE_SMPL:
+                xrt_timestamp = time.time_ns()
+            else:
+                xrt_timestamp = xrt.get_time_stamp_ns()
             if xrt_timestamp == self.last_xrt_timestamp:
                 return
             self.last_xrt_timestamp = xrt_timestamp
@@ -1821,16 +2137,21 @@ def run_pico_manager(
       A+X: Toggle between planner and pose mode
       A+B+X+Y: Toggle policy start/stop
     """
+    if SMPLService is None:
+        raise ImportError(
+            "SMPLService not available. Install the required package to use PicoReader."
+        )
     if xrt is None:
         raise ImportError(
             "XRoboToolkit SDK not available. Install xrobotoolkit_sdk to run the manager."
         )
-    subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
-    xrt.init()
-    print("Waiting for body tracking data...")
-    while not xrt.is_body_data_available():
-        print("waiting for body data...")
-        time.sleep(1)
+    if not USE_SMPL:    
+        subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
+        xrt.init()
+        print("Waiting for body tracking data...")
+        while not xrt.is_body_data_available():
+            print("waiting for body data...")
+            time.sleep(1)
 
     context = zmq.Context()
     socket = context.socket(zmq.PUB)
@@ -1984,6 +2305,7 @@ def run_pico_manager(
 
             # Handle mode transitions before running loop
             if new_mode != current_mode:
+                print(f"[Manager] Transitioning from {current_mode.name} to {new_mode.name}")
                 if current_mode == StreamMode.POSE:
                     pose_streamer.on_mode_exit()
 

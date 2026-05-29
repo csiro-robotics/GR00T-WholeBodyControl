@@ -324,7 +324,7 @@ class BaseConfig(ArgsConfigTemplate):
         with open(config_path) as file:
             wbc_config = yaml.load(file, Loader=yaml.FullLoader)
 
-        wbc_config = override_wbc_config(wbc_config, self)
+        wbc_config = override_wbc_config(wbc_config, self, missed_keys_only=True)
 
         return wbc_config
 

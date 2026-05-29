@@ -3,15 +3,11 @@ from pathlib import Path
 import yaml
 from enum import Enum
 
-class HandType(Enum):
-    INSPIRE_HAND = "./assets/inspire_hand/inspire_hand.yml"
-    UNITREE_DEX3 = "./assets/unitree_hand/unitree_dex3.yml"
-
 class HandRetargeting:
-    def __init__(self, hand_type: HandType):
+    def __init__(self):
         RetargetingConfig.set_default_urdf_dir(str(Path(__file__).parent / 'assets'))
 
-        config_file_path = Path(__file__).parent / hand_type.value
+        config_file_path = Path(__file__).parent / "./assets/unitree_hand/unitree_dex3.yml"
 
         try:
             with config_file_path.open('r') as f:
@@ -38,7 +34,6 @@ class HandRetargeting:
                                                 'right_hand_index_0_joint', 'right_hand_index_1_joint' ]
             self.left_dex_retargeting_to_hardware = [ self.left_retargeting_joint_names.index(name) for name in self.left_dex3_api_joint_names]
             self.right_dex_retargeting_to_hardware = [ self.right_retargeting_joint_names.index(name) for name in self.right_dex3_api_joint_names]
-
         
         except FileNotFoundError:
             print(f"Configuration file not found: {config_file_path}")
