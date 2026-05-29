@@ -1,0 +1,3 @@
+[submodule "gear_sonic/utils/hand/dex-retargeting"]
+	path = gear_sonic/utils/hand/dex-retargeting
+	url = https://github.com/silencht/dex-retargeting
