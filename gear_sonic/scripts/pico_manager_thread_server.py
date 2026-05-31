@@ -1,3 +1,8 @@
+
+# ---------------------------------------------------------------------------
+# Glove UDP/Visualizer integration (imported from pico_glove_utils.py)
+# ---------------------------------------------------------------------------
+from gear_sonic.scripts.pico_glove_utils import launch_glove_visualizer, start_glove_udp_receiver
 # Pico SMPL stream server for body tracking visualization
 
 """
@@ -47,7 +52,50 @@ except ImportError:
     _KB_AVAILABLE = False
 
 
+
 WITH_HAND_VR = True
+
+# ---------------------------------------------------------------------------
+# Argument parser for hand data source selection
+# ---------------------------------------------------------------------------
+import argparse
+
+# ---------------------------------------------------------------------------
+# Argument parser for hand data source selection (now includes glove)
+# ---------------------------------------------------------------------------
+parser = argparse.ArgumentParser(description='Pico Manager Thread Server', add_help=False)
+parser.add_argument('--hand-source', type=str, default='headset', choices=['openxr', 'headset', 'glove'],
+    help='Select hand data source for dex_retargeting: "openxr" (Pico/OpenXR hand tracking), "glove" (UDP glove), or "headset" (default)')
+parser.add_argument('--glove-port', type=int, default=9700, help='UDP port to receive glove joint data (default: 9700)')
+parser.add_argument('--glove-ip', type=str, default='0.0.0.0', help='IP to bind UDP glove receiver (default: 0.0.0.0)')
+args, unknown = parser.parse_known_args()
+
+# ---------------------------------------------------------------------------
+# Hand data source selection logic
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Hand data source selection logic (now includes glove)
+# ---------------------------------------------------------------------------
+if args.hand_source == 'openxr':
+    print("[INFO] Using OpenXR hand data for dex_retargeting.")
+    from gear_sonic.utils.hand.pico_hand_tracking import PicoHandTracking
+    hand_tracking_source = 'openxr'
+    # ...existing OpenXR pipeline...
+elif args.hand_source == 'glove':
+    print(f"[INFO] Using StretchSense glove data for dex_retargeting (UDP {args.glove_ip}:{args.glove_port})")
+    import threading
+    glove_joint_data = {'joints': None, 'timestamp': 0.0}
+    glove_lock = threading.Lock()
+    # Start UDP receiver and visualizer using utility functions
+    start_glove_udp_receiver(args.glove_ip, args.glove_port, glove_joint_data, glove_lock)
+    launch_glove_visualizer(glove_joint_data, glove_lock)
+    hand_tracking_source = 'glove'
+else:
+    print("[INFO] Using headset hand data for dex_retargeting.")
+    hand_tracking_source = 'headset'
+
+# ...existing code...
 
 class _KeyboardState:
     """
@@ -1575,7 +1623,16 @@ class PoseStreamer:
         # Get A and B button states for data collection control
         a_pressed, b_pressed, x_pressed, y_pressed = get_abxy_buttons()
 
-        left_hand_active, left_hand_pose, right_hand_active, right_hand_pose = get_hand_data()
+        # --- PATCH: Use glove data if selected ---
+        global hand_tracking_source, glove_joint_data, glove_lock
+        if hand_tracking_source == 'glove':
+            with glove_lock:
+                glove_joints = glove_joint_data['joints']
+            left_hand_active = right_hand_active = glove_joints is not None
+            left_hand_pose = right_hand_pose = glove_joints
+        else:
+            left_hand_active, left_hand_pose, right_hand_active, right_hand_pose = get_hand_data()
+        # --- END PATCH ---
 
         # Data collection toggle logic (edge-triggered)
         # Left grip + A = toggle_data_collection
